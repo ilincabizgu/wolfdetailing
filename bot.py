@@ -1,8 +1,8 @@
 import os
 import uuid
 import logging
-from datetime import datetime, timedelta, time as dtime
 import asyncio
+from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
 from telegram import (
@@ -83,6 +83,7 @@ def format_date_label(dt: datetime, lang: str) -> str:
     weekday = WEEKDAYS_RO[dt.weekday()] if lang == "ro" else WEEKDAYS_RU[dt.weekday()]
     return f"{weekday}, {dt.strftime('%d.%m')}"
 
+
 def generate_time_slots(start: str, end: str, slot_minutes=30):
     start_dt = datetime.strptime(start, "%H:%M")
     end_dt = datetime.strptime(end, "%H:%M")
@@ -93,11 +94,273 @@ def generate_time_slots(start: str, end: str, slot_minutes=30):
         cur += timedelta(minutes=slot_minutes)
     return slots
 
-# (rest of handlers unchanged — omitted here for brevity in this snippet)
-# ... include start, choose_lang_callback, date_chosen, time_chosen, car_chosen,
-# service_toggle, phone_received, name_received, confirm_callback, cancel_callback,
-# back_handlers, unknown, reminders_job as in previous version ...
 
+# -----------------------
+# Handlers (defined at module level)
+# -----------------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [
+        [
+            InlineKeyboardButton("Română 🇷🇴", callback_data="lang:ro"),
+            InlineKeyboardButton("Русский 🇷🇺", callback_data="lang:ru"),
+        ]
+    ]
+    # If start invoked via callback_query or message, handle both
+    if update.message:
+        await update.message.reply_text(
+            "Bun venit! / Добро пожаловать!\nAlege limba / Выберите язык:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+    elif update.callback_query:
+        await update.callback_query.edit_message_text(
+            "Bun venit! / Добро пожаловать!\nAlege limba / Выберите язык:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+    return LANG
+
+
+async def choose_lang_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    lang = query.data.split(":")[1]
+    context.user_data["lang"] = lang
+    now = datetime.now()
+    dates = [now + timedelta(days=i) for i in range(0, 7)]
+    buttons = []
+    for d in dates:
+        label = format_date_label(d, "ro" if lang == "ro" else "ru")
+        buttons.append([InlineKeyboardButton(label, callback_data=f"date:{d.strftime('%Y-%m-%d')}")])
+    buttons.append([InlineKeyboardButton("❌ Anulează" if lang == "ro" else "❌ Отмена", callback_data="cancel")])
+    text = "Bine ați venit la Wolf Detailing! 🚗\nAlege ziua pentru programare:" if lang == "ro" else "Добро пожаловать в Wolf Detailing! 🚗\nВыберите день для записи:"
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+    return DATE
+
+
+async def date_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data.split(":")[1]  # YYYY-MM-DD
+    context.user_data["date"] = data
+    lang = context.user_data.get("lang", "ro")
+    booked = sheets.get_bookings_for_date(data)  # returns list of dicts
+    booked_times = {row.get("Ora") for row in booked}
+    slots = generate_time_slots(WORK_START, WORK_END, slot_minutes=30)
+    buttons = []
+    for s in slots:
+        if s in booked_times:
+            label = f"{s} ❌"
+            buttons.append([InlineKeyboardButton(label, callback_data="disabled")])
+        else:
+            buttons.append([InlineKeyboardButton(s, callback_data=f"time:{s}")])
+    back_label = "⬅️ Înapoi" if lang == "ro" else "⬅️ Назад"
+    cancel_label = "❌ Anulează" if lang == "ro" else "❌ Отмена"
+    buttons.append([InlineKeyboardButton(back_label, callback_data="back_to_lang"),
+                    InlineKeyboardButton(cancel_label, callback_data="cancel")])
+    await query.edit_message_text(
+        (f"Alege ora pentru {data}" if lang == "ro" else f"Выберите время на {data}"),
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+    return TIME
+
+
+async def time_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.data == "disabled":
+        return TIME
+    time_str = query.data.split(":")[1]
+    context.user_data["time"] = time_str
+    lang = context.user_data.get("lang", "ro")
+    buttons = [[InlineKeyboardButton(ct, callback_data=f"car:{ct}")] for ct in CAR_TYPES]
+    back_label = "⬅️ Înapoi" if lang == "ro" else "⬅️ Назад"
+    buttons.append([InlineKeyboardButton(back_label, callback_data="back_to_date")])
+    await query.edit_message_text(
+        ("Alege tipul automobilului:" if lang == "ro" else "Выберите тип автомобиля:"),
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+    return CAR_TYPE
+
+
+async def car_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    car = query.data.split(":")[1]
+    context.user_data["car_type"] = car
+    lang = context.user_data.get("lang", "ro")
+    context.user_data.setdefault("services", set())
+    buttons = []
+    for key, price in SERVICES:
+        sel = "✅ " if key in context.user_data["services"] else ""
+        buttons.append([InlineKeyboardButton(f"{sel}{key} — de la {price} MDL", callback_data=f"service:{key}")])
+    buttons.append([
+        InlineKeyboardButton("🔁 Înapoi" if lang == "ro" else "🔁 Назад", callback_data="back_to_time"),
+        InlineKeyboardButton("➡️ Continuă" if lang == "ro" else "➡️ Продолжить", callback_data="services_done"),
+    ])
+    await query.edit_message_text(
+        ("Alege serviciile (poți selecta mai multe):" if lang == "ro" else "Выберите услуги (можно несколько):"),
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+    return SERVICES_STATE
+
+
+async def service_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+    if data == "services_done":
+        if not context.user_data.get("services"):
+            lang = context.user_data.get("lang", "ro")
+            await query.answer("Selectează cel puțin un serviciu." if lang == "ro" else "Выберите хотя бы одну услугу.", show_alert=True)
+            return SERVICES_STATE
+        lang = context.user_data.get("lang", "ro")
+        kb = [
+            [KeyboardButton("📞 Trimite contactul", request_contact=True)],
+        ]
+        text = "Trimite numărul de telefon (poți folosi butonul sau scrie direct):" if lang == "ro" else "Отправьте номер телефона (через кнопку или напишите):"
+        await query.edit_message_text(text)
+        await query.message.reply_text(text, reply_markup=ReplyKeyboardMarkup(kb, one_time_keyboard=True, resize_keyboard=True))
+        return PHONE
+    key = data.split(":")[1]
+    services: set = context.user_data.setdefault("services", set())
+    if key in services:
+        services.remove(key)
+    else:
+        services.add(key)
+    lang = context.user_data.get("lang", "ro")
+    buttons = []
+    for k, price in SERVICES:
+        sel = "✅ " if k in services else ""
+        buttons.append([InlineKeyboardButton(f"{sel}{k} — de la {price} MDL", callback_data=f"service:{k}")])
+    buttons.append([
+        InlineKeyboardButton("🔁 Înapoi" if lang == "ro" else "🔁 Назад", callback_data="back_to_time"),
+        InlineKeyboardButton("➡️ Continuă" if lang == "ro" else "➡️ Продолжить", callback_data="services_done"),
+    ])
+    await query.edit_message_text(
+        ("Alege serviciile (poți selecta mai multe):" if lang == "ro" else "Выберите услуги (можно несколько):"),
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+    return SERVICES_STATE
+
+
+async def phone_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    lang = context.user_data.get("lang", "ro")
+    contact = None
+    if update.message.contact:
+        contact = update.message.contact.phone_number
+    else:
+        contact = update.message.text.strip()
+    context.user_data["phone"] = contact
+    text = "Introdu prenumele:" if lang == "ro" else "Введите имя (только имя):"
+    await update.message.reply_text(text, reply_markup=None)
+    return NAME
+
+
+async def name_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    name = update.message.text.strip()
+    context.user_data["name"] = name
+    lang = context.user_data.get("lang", "ro")
+    date = context.user_data.get("date")
+    time_s = context.user_data.get("time")
+    car = context.user_data.get("car_type")
+    services = list(context.user_data.get("services", []))
+    price_map = {k: p for k, p in SERVICES}
+    total = sum(price_map[s] for s in services if s in price_map)
+    services_text = "\n".join([f"- {s} — de la {price_map.get(s, '?')} MDL" for s in services])
+    recap = (
+        (f"❗️ Recapitulare:\nZi: {date}\nOra: {time_s}\nTip: {car}\nServicii:\n{services_text}\nNume: {name}\nTelefon: {context.user_data.get('phone')}\n\nTotal estimativ: de la {total} MDL")
+        if lang == "ro"
+        else (f"❗️ Сводка:\nДень: {date}\nВремя: {time_s}\nТип: {car}\nУслуги:\n{services_text}\nИмя: {name}\nТелефон: {context.user_data.get('phone')}\n\nОриентировочная сумма: от {total} MDL")
+    )
+    buttons = [
+        [
+            InlineKeyboardButton("✅ Confirmă programarea" if lang == "ro" else "✅ Подтвердить запись", callback_data="confirm"),
+            InlineKeyboardButton("❌ Anulează" if lang == "ro" else "❌ Отменить", callback_data="cancel"),
+        ]
+    ]
+    await update.message.reply_text(recap, reply_markup=InlineKeyboardMarkup(buttons))
+    return CONFIRM
+
+
+async def confirm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    lang = context.user_data.get("lang", "ro")
+    appointment_id = str(uuid.uuid4())
+    date = context.user_data.get("date")
+    time_s = context.user_data.get("time")
+    car = context.user_data.get("car_type")
+    services = list(context.user_data.get("services", []))
+    name = context.user_data.get("name")
+    phone = context.user_data.get("phone")
+    price_map = {k: p for k, p in SERVICES}
+    total = sum(price_map.get(s, 0) for s in services)
+
+    try:
+        chat_id = query.message.chat.id
+    except Exception:
+        chat_id = query.from_user.id if query.from_user else None
+
+    row = [
+        appointment_id,
+        date,
+        time_s,
+        car,
+        "; ".join(services),
+        name,
+        phone,
+        str(chat_id) if chat_id is not None else "",
+        "Nou",
+        datetime.now().isoformat(timespec="seconds"),
+    ]
+    sheets.append_row(row)
+
+    group_text = (
+        f"📨 New booking / Новая запись\nID: {appointment_id}\nData: {date}\nOra: {time_s}\nTip: {car}\nServicii: {', '.join(services)}\nNume: {name}\nTelefon: {phone}\nChatID: {chat_id}"
+    )
+    try:
+        await context.bot.send_message(chat_id=int(TELEGRAM_GROUP_ID), text=group_text)
+    except Exception as e:
+        log.exception("Failed to send to group: %s", e)
+
+    user_text = (f"✅ Programarea a fost confirmată!\nID: {appointment_id}\nTe așteptăm la {time_s}, {date}\nAdresă: str. Mircești 114, Chișinău 🚗")
+    if lang != "ro":
+        user_text = (f"✅ Запись подтверждена!\nID: {appointment_id}\nЖдём вас в {time_s}, {date}\nАдрес: str. Mircești 114, Chișinăу 🚗")
+    await query.edit_message_text(user_text)
+    context.user_data.clear()
+    return ConversationHandler.END
+
+
+async def cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    lang = context.user_data.get("lang", "ro")
+    text = "Programarea a fost anulată." if lang == "ro" else "Запись отменена."
+    await query.edit_message_text(text)
+    context.user_data.clear()
+    return ConversationHandler.END
+
+
+async def back_handlers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    cb = query.data
+    if cb == "back_to_lang":
+        await choose_lang_callback(update, context)
+        return DATE
+    if cb == "back_to_date":
+        await choose_lang_callback(update, context)
+        return DATE
+    if cb == "back_to_time":
+        await date_chosen(update, context)
+        return TIME
+    return ConversationHandler.END
+
+
+async def unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Comandă necunoscută / Неизвестная команда.")
+
+
+# Reminders job
 async def reminders_job(app: Application):
     log.info("Running reminders job...")
     now = datetime.now()
@@ -125,19 +388,19 @@ async def reminders_job(app: Application):
         except Exception:
             log.exception("Failed sending reminder to %s", chat_id)
 
-# New startup callback that registers the job and starts the scheduler
+
+# Startup callback: register job and start scheduler after event loop is running
 async def on_startup(app: Application):
     log.info("on_startup: registering scheduler job and starting scheduler")
-    # schedule the reminders_job to run every minute — wrap call so it runs in the running loop
     scheduler.add_job(lambda: asyncio.create_task(reminders_job(app)), "interval", minutes=1, id="reminders_job", replace_existing=True)
     scheduler.start()
     log.info("Scheduler started")
+
 
 def main():
     # Ensure sheet header before starting the bot
     sheets.ensure_header()
 
-    # Build application and register post_init startup callback so scheduler starts after event loop exists
     app = Application.builder().token(TELEGRAM_TOKEN).post_init(on_startup).build()
 
     conv = ConversationHandler(
@@ -180,6 +443,7 @@ def main():
 
     log.info("Bot started")
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
